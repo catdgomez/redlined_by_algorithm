@@ -18,8 +18,8 @@ BASELINE_COLOR = "#e76624"   # orange: the comparison group
 GROUP_RANGE_COLOR    = "#ffffff"
 BASELINE_RANGE_COLOR = "#ffb88f"
 
-# The thick line that highlights the gap between the two groups
-GAP_COLOR = "#ffd84d"   # yellow
+# The thin line that highlights the gap between the two groups
+GAP_COLOR = "#ff4d4d"   # red
 
 # One color for each kind of group, used when a chart mixes them.
 # Orange is not used here because it always means the comparison group.

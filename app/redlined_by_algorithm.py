@@ -55,8 +55,6 @@ def rates_by(label_sql, source_sql, group_rule, baseline_rule, minimum):
         group by 1
         -- Both groups need enough applications, or the gap between them means very little
         having group_n >= {int(minimum)} and base_n >= {int(minimum)}
-        -- Biggest gap first
-        order by base_rate - group_rate desc
     """)
 
 
@@ -188,17 +186,37 @@ if measured.empty:
     st.stop()
 
 # ── Choices for the lender and underwriting system charts ─────────────────────
-st.markdown("**For Charts 3 and 4:**")
-choice1, choice2, choice3 = st.columns(3)
-with choice1:
-    # The first choice looks across every race, ethnicity, age, and gender group
-    EVERY_GROUP = "Every group: show the biggest gaps"
-    focus = st.selectbox("Which group?", [EVERY_GROUP] + list(measured["group_name"]))
-with choice2:
-    # Starts at 100 so a gap is not based on only a few dozen applications
-    minimum = st.slider("Minimum applications from each group", 10, 500, 100, step=10)
-with choice3:
-    how_many = st.slider("Number of lenders to show", 5, 30, 10, step=5)
+# The menu and slider appear on both the Lenders and Underwriting tabs. The app remembers
+# one shared answer for each, so a choice made on one tab also applies to the other.
+EVERY_GROUP   = "Every group: show the biggest gaps"     # looks across race, ethnicity, age, and gender
+focus_choices = [EVERY_GROUP] + list(measured["group_name"])
+
+# Start with every group, and go back to it if the chosen group is no longer on the list
+if st.session_state.get("focus") not in focus_choices:
+    st.session_state["focus"] = EVERY_GROUP
+# Starts at 100 so a gap is not based on only a few dozen applications
+st.session_state.setdefault("minimum", 100)
+focus, minimum = st.session_state["focus"], st.session_state["minimum"]
+
+
+def remember(name, tab):
+    """Save a choice made on one tab as the shared answer for both tabs."""
+    st.session_state[name] = st.session_state[f"{name}_{tab}"]
+
+
+def show_choices(tab):
+    """
+    Draw the group menu and minimum slider on one tab, set to the shared answers.
+    Returns the third space in the row, which is free for a choice only that tab needs.
+    """
+    st.session_state[f"focus_{tab}"]   = focus
+    st.session_state[f"minimum_{tab}"] = minimum
+    left, middle, right = st.columns(3, vertical_alignment="bottom")
+    left.selectbox("Which group?", focus_choices, key=f"focus_{tab}", on_change=remember, args=("focus", tab))
+    middle.slider("Minimum applications from each group", 10, 500, step=10,
+                  key=f"minimum_{tab}", on_change=remember, args=("minimum", tab))
+    return right
+
 
 # ── Where everything goes ─────────────────────────────────────────────────────
 # Each chart has its own tab unless the side-by-side switch is on
@@ -277,6 +295,8 @@ with chart2_area:
 RAW_NOTE = ("These are actual approval rates with nothing held constant. Differences in finances and loans are "
             "still mixed in, so a gap does not show that a lender or system treats a group unfairly. "
             "The thin lines show the 95% likely range. A wide range means there were few applications. "
+            "**The gap is the space between the two ranges**, not between the two rates, so it is a cautious "
+            "measure. If the ranges overlap, no gap is counted, though a smaller difference could still exist. "
             "The minimum number of applications applies to both groups.")
 
 # SQL tests for who is in the chosen group and the comparison group
@@ -300,16 +320,24 @@ def likely_range(rate, count):
 
 
 def add_ranges(data):
-    """Add the 95% likely ranges for both rates and for the gap between them."""
+    """Add the 95% likely range for both rates, and the gap between those ranges."""
     data = data.copy()
     data["group_low"], data["group_high"] = likely_range(data["group_rate"], data["group_n"])
     data["base_low"],  data["base_high"]  = likely_range(data["base_rate"],  data["base_n"])
 
-    # The gap's own range combines the uncertainty in both rates (the Newcombe method)
-    data["gap"] = data["base_rate"] - data["group_rate"]
-    data["gap_low"]  = data["gap"] - ((data["base_rate"] - data["base_low"])**2 + (data["group_high"] - data["group_rate"])**2) ** 0.5
-    data["gap_high"] = data["gap"] + ((data["base_high"] - data["base_rate"])**2 + (data["group_rate"] - data["group_low"])**2) ** 0.5
+    # The simple difference between the two actual rates
+    data["rate_gap"] = data["base_rate"] - data["group_rate"]
+    # The gap runs from the top of the lower group's range to the bottom of the higher group's range.
+    # It is zero when the ranges overlap, and negative when the comparison group is the lower one.
+    below = (data["base_low"] - data["group_high"]).clip(lower=0)
+    above = (data["group_low"] - data["base_high"]).clip(lower=0)
+    data["gap"] = below - above
     return data
+
+
+def sort_by_gap(data):
+    """Biggest gap first. Rows with the same gap, such as zero, go by the difference in actual rates."""
+    return data.sort_values(["gap", "rate_gap"], ascending=False)
 
 
 def biggest_gaps(rows):
@@ -322,9 +350,9 @@ def biggest_gaps(rows):
         rows[f"group_{part}"] = np.where(flip, high, low)
         rows[f"base_{part}"]  = np.where(flip, low, high)
     rows = add_ranges(rows)
-    # Looking at this many pairs turns up big gaps by chance, so leave out the uncertain ones
-    rows = rows[rows["gap_low"] > 0]
-    return rows.sort_values("gap", ascending=False).drop_duplicates("label")
+    # Looking at this many pairs turns up big differences by chance, so leave out ranges that overlap
+    rows = rows[rows["gap"] > 0]
+    return sort_by_gap(rows).drop_duplicates("label")
 
 
 def label_rows(data, names):
@@ -339,11 +367,13 @@ def label_rows(data, names):
 
 
 def rate_chart(data, low_name, high_name):
-    """Bars for one group, orange diamonds for the other, and a yellow line for the gap."""
-    data = add_ranges(data)
-    # If the range includes zero, there may be no real gap, so the label says so
-    data["gap_label"] = [f"<b>{gap * 100:.0f}-point gap</b>" + (" (uncertain)" if low <= 0 <= high else "")
-                         for gap, low, high in zip(data["gap"], data["gap_low"], data["gap_high"])]
+    """Bars for one group, orange diamonds for the other, and a thin red line for the gap."""
+    def gap_text(gap):
+        # A very small gap would round to "0 points", so word it differently
+        if abs(gap) < 0.005:
+            return "<b>Gap under 1 point</b>"
+        return f"<b>{gap * 100:.0f}-point gap</b>"
+    data["gap_label"] = [gap_text(gap) for gap in data["gap"]]
     fig = go.Figure()
     fig.add_bar(
         x=data["group_rate"], y=data["label"], orientation="h", name=low_name, marker_color=GROUP_COLOR,
@@ -358,17 +388,19 @@ def rate_chart(data, low_name, high_name):
         hovertemplate="%{y}<br>%{customdata[3]}: %{x:.1%}<br>95% range: %{customdata[1]:.1%} to %{customdata[2]:.1%}<br>"
                       "Applications: %{customdata[0]:,}<extra></extra>",
     )
-    # A yellow line from the end of the bar to the diamond highlights the gap
+    # A thin red line from the edge of one range to the edge of the other highlights the gap
     gap_x, gap_y = [], []
     for row in data.itertuples():
-        gap_x += [row.group_rate, row.base_rate, None]      # None breaks the line between rows
+        edges = (row.group_high, row.base_low) if row.gap > 0 else (row.base_high, row.group_low)
+        gap_x += [*edges, None]                             # None breaks the line between rows
         gap_y += [row.label, row.label, None]
-    fig.add_scatter(x=gap_x, y=gap_y, mode="lines", name="Gap", line=dict(color=GAP_COLOR, width=7),
-                    opacity=0.75, hoverinfo="skip")
+    fig.add_scatter(x=gap_x, y=gap_y, mode="lines", name="Gap between ranges", line=dict(color=GAP_COLOR, width=3),
+                    hoverinfo="skip")
     # The size of the gap, written to the right of everything else in the row
     fig.add_scatter(
-        x=data[["base_high", "group_high"]].max(axis=1) + 0.01, y=data["label"], mode="text",
-        text=data["gap_label"], textposition="middle right", textfont=dict(color=GAP_COLOR, size=14),
+        x=data[["base_high", "group_high"]].max(axis=1), y=data["label"], mode="text",
+        # Blank spaces keep the label clear of the diamond, even when the chart is narrow
+        text="&nbsp;&nbsp;&nbsp;" + data["gap_label"], textposition="middle right", textfont=dict(color=GAP_COLOR, size=14),
         showlegend=False, cliponaxis=False, hoverinfo="skip",
     )
     fig.add_scatter(
@@ -378,25 +410,41 @@ def rate_chart(data, low_name, high_name):
         error_x=dict(type="data", symmetric=False, thickness=2, width=5, color=BASELINE_RANGE_COLOR,
                      array=data["base_high"] - data["base_rate"],
                      arrayminus=data["base_rate"] - data["base_low"]),
-        customdata=data[["base_n", "base_low", "base_high", "gap", "gap_low", "gap_high", "base_name"]],
-        hovertemplate="%{y}<br>%{customdata[6]}: %{x:.1%}<br>95% range: %{customdata[1]:.1%} to %{customdata[2]:.1%}<br>"
+        customdata=data[["base_n", "base_low", "base_high", "gap", "rate_gap", "base_name"]],
+        hovertemplate="%{y}<br>%{customdata[5]}: %{x:.1%}<br>95% range: %{customdata[1]:.1%} to %{customdata[2]:.1%}<br>"
                       "Applications: %{customdata[0]:,}<br>"
-                      "Gap: %{customdata[3]:.1%} (95% range: %{customdata[4]:.1%} to %{customdata[5]:.1%})<extra></extra>",
+                      "Gap between the ranges: %{customdata[3]:.1%}<br>"
+                      "Difference between the actual rates: %{customdata[4]:.1%}<extra></extra>",
     )
     fig.update_xaxes(title="Actual approval rate", tickformat=".0%", range=[0, 1.25],
                      tickvals=[0, .2, .4, .6, .8, 1])
-    fig.update_yaxes(autorange="reversed", type="category")
-    fig.update_layout(height=150 + (72 if show_every_group else 46) * len(data), bargap=0.4, margin=dict(l=0, r=20, t=45, b=0),
-                      legend=dict(orientation="h", yanchor="bottom", y=1.01, x=0))
+    # First row at the top, with the same space around every row
+    row_height = 72 if show_every_group else 46
+    fig.update_yaxes(range=[len(data) - 0.5, -0.5], type="category")
+    # The legend is written above the chart by show_legend, so the built-in one is off
+    fig.update_layout(height=70 + row_height * len(data), bargap=0.4, margin=dict(l=0, r=20, t=10, b=0),
+                      showlegend=False)
     return style_chart(fig)
+
+
+def show_legend(low_name, high_name):
+    """Write the legend above the chart, where it can't cover any bars."""
+    # Each shape matches the chart: a square for bars, a thin line for gaps, a diamond for markers
+    items = [("width:13px; height:13px", GROUP_COLOR, low_name),
+             ("width:30px; height:3px", GAP_COLOR, "Gap between ranges"),
+             ("width:10px; height:10px; transform:rotate(45deg)", BASELINE_COLOR, high_name)]
+    st.markdown(" ".join(f'<span style="white-space:nowrap; margin-right:24px">'
+                         f'<span style="display:inline-block; vertical-align:middle; margin-right:8px; '
+                         f'{shape}; background:{color}"></span>{name}</span>'
+                         for shape, color, name in items), unsafe_allow_html=True)
 
 
 # Legend names, and the explanation that goes with each view
 if show_every_group:
     LOW_NAME, HIGH_NAME = "Group approved less often", "Group approved more often"
     EVERY_NOTE = ("Looks across every race, ethnicity, age, and gender group and shows the single biggest gap for each "
-                  "{thing}, biggest first. Each row names the two groups. Gaps that could easily be chance are left out, but with this "
-                  "many comparisons a few may still be. The \"Who do you want to compare?\" menu does not change this view.")
+                  "{thing}, biggest first. Each row names the two groups. With this many comparisons, "
+                  "a few gaps may still be chance. The \"Who do you want to compare?\" menu does not change this view.")
 else:
     LOW_NAME, HIGH_NAME = focus, base_name
 
@@ -406,11 +454,12 @@ def get_rates(label_sql, source_sql):
     if show_every_group:
         return biggest_gaps(rates_for_every_group(label_sql, source_sql, minimum))
     rows = rates_by(label_sql, source_sql, focus_rule, comp_rule, minimum)
-    return rows.assign(group_name=focus, base_name=base_name)
+    return sort_by_gap(add_ranges(rows.assign(group_name=focus, base_name=base_name)))
 
 
 with chart3_area:
     st.markdown("#### Chart 3 - Lenders with the biggest gaps")
+    how_many = show_choices("lenders").slider("Number of lenders to show", 5, 30, 10, step=5)
     if show_every_group:
         st.markdown(EVERY_NOTE.format(thing="lender"))
     else:
@@ -418,20 +467,22 @@ with chart3_area:
                     "with the biggest gap first.")
     st.markdown(RAW_NOTE)
     lenders = get_rates("lei", loans_sql)
-    # Keep only lenders where there is a gap, then take the top of the list
-    lenders = lenders[lenders["base_rate"] > lenders["group_rate"]].head(how_many).copy()
+    # Keep only lenders where the two ranges don't overlap, then take the top of the list
+    lenders = lenders[lenders["gap"] > 0].head(how_many).copy()
     if lenders.empty:
-        st.info("No lender has a gap with that many applications from both groups. Try a lower minimum.")
+        st.info("No lender has a gap between the ranges with that many applications from both groups. Try a lower minimum.")
     else:
         # Swap each ID code for the lender's name. If a name is missing, keep the code.
         names = run_sql(f"select lei, name from '{LENDER_FILE}'").set_index("lei")["name"]
         lenders = label_rows(lenders, lenders["label"].map(names).fillna(lenders["label"]))
+        show_legend(LOW_NAME, HIGH_NAME)
         st.plotly_chart(rate_chart(lenders, LOW_NAME, HIGH_NAME), width="stretch")
         st.markdown("Lender names come from the official list of lenders that report HMDA data for 2020-2024, the same "
                     "years as this data. If a lender changed its name, the most recent one is shown.")
 
 with chart4_area:
     st.markdown("#### Chart 4 - Automated underwriting systems by size of gap")
+    show_choices("systems")
     if show_every_group:
         st.markdown(EVERY_NOTE.format(thing="system"))
     else:
@@ -442,10 +493,17 @@ with chart4_area:
     aus_sql = f"""(select * from (select *, unnest(["aus-1", "aus-2", "aus-3", "aus-4", "aus-5"]) as aus from {loans_sql})
                   where aus is not null and aus not in (6, 1111))"""
     systems = get_rates("aus::int", aus_sql).copy()
+    system_names = systems["label"].map(AUS_NAMES).fillna("Code " + systems["label"].astype(str))
+    # Leave out systems where the two ranges overlap, but name them so nobody wonders where they went
+    overlap = systems["gap"] == 0
+    systems, left_out = systems[~overlap].copy(), list(system_names[overlap])
+    if left_out:
+        st.markdown("Not shown because the ranges overlap: " + ", ".join(left_out) + ".")
     if systems.empty:
-        st.info("No system has that many applications from both groups. Try a lower minimum.")
+        st.info("No system has a gap between the ranges with that many applications from both groups. Try a lower minimum.")
     else:
-        systems = label_rows(systems, systems["label"].map(AUS_NAMES).fillna("Code " + systems["label"].astype(str)))
+        systems = label_rows(systems, system_names[~overlap])
+        show_legend(LOW_NAME, HIGH_NAME)
         st.plotly_chart(rate_chart(systems, LOW_NAME, HIGH_NAME), width="stretch")
         st.markdown("An application run through several systems is counted once for each. "
                     "The lender, not the system, makes the final decision.")
