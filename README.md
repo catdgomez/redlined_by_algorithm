@@ -1,6 +1,8 @@
 # Redlined by Algorithm
 This project analyzes Home Mortgage Disclosure Act data to detect potential discrimination by race and other protected classes. 
 
+**Live app:** https://catdgomez-redlinedbyalgorithm.streamlit.app/
+
 ### Goal: 
 Used logistic regression to predict mortgage loan approval outcomes and identify whether race and other protected classes remained statistically significant predictors of denial even after controlling for legitimate financial factors. 
 

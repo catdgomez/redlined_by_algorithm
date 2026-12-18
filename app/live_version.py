@@ -193,7 +193,8 @@ except Exception as e:
 @st.cache_data
 def load_panel():
     try:
-        panel = pd.read_csv("2022_public_panel.csv")
+        # The charts below expect the name column to be called respondent_name
+        panel = pd.read_csv("./app/lender_names.csv").rename(columns={"name": "respondent_name"})
         if 'lei' in panel.columns and 'respondent_name' in panel.columns:
             return panel[['lei', 'respondent_name']].drop_duplicates()
     except Exception:
@@ -409,7 +410,7 @@ st.sidebar.subheader("Lender and AUS chart settings",
 
 min_applications = st.sidebar.slider(
     "Minimum applications per lender", min_value=10, max_value=500, value=50, step=10,
-    help="Only show lenders with at least this many applications from the selected group"
+    help="Only show lenders with at least this many applications from both groups"
 )
 top_n_lenders = st.sidebar.slider(
     "Number of lenders to show", min_value=5, max_value=30, value=5, step=5,
@@ -970,10 +971,10 @@ with chart3_area:
     # ── CHART 3: LENDER RAW APPROVAL RATES ───────────────────────────────────
     # ══════════════════════════════════════════════════════════════════════════════
 
-    st.subheader("Chart 3 - Lenders with the Lowest Approval Rates")
+    st.subheader("Chart 3 - Lenders with the Biggest Gaps")
     st.markdown(f"""
     Raw approval rate for **{focus_label}** applicants at each lender with 95% confidence intervals,  
-    ordered from lowest to highest. This is the observed approval percentage — not model-based.
+    with the biggest gap from the comparison group first. This is the observed approval percentage — not model-based.
     """)
 
     if 'lei' not in df.columns:
@@ -1010,7 +1011,12 @@ with chart3_area:
             st.warning(f"No lenders have at least {min_applications} applications from {focus_label}. Try lowering the minimum applications slider.")
         else:
             # Keep the lenders with the lowest approval rates
-            bottom_lenders = lender_stats.nsmallest(top_n_lenders, 'approval_rate')
+            # The gap is how far the chosen group's rate is below the comparison group's rate.
+            # Both groups need enough applications, or the gap means very little.
+            base_rates = comp_df.groupby('lei')[target_var].agg(['mean', 'size'])
+            base_rates = base_rates[base_rates['size'] >= min_applications]['mean']
+            lender_stats['gap'] = lender_stats['lei'].map(base_rates) - lender_stats['approval_rate']
+            bottom_lenders = lender_stats[lender_stats['gap'] > 0].nlargest(top_n_lenders, 'gap')
 
             # Add institution names
             if panel_df is not None:
@@ -1038,7 +1044,8 @@ with chart3_area:
                     on='lei', how='left'
                 )
 
-            bottom_lenders = bottom_lenders.sort_values('approval_rate', ascending=True)
+            # Plotly draws from the bottom up, so this puts the biggest gap at the top
+            bottom_lenders = bottom_lenders.sort_values('gap', ascending=True)
 
             lender_height_px = max(300, len(bottom_lenders) * 40 + 100)
             # Blue bars: the chosen group. Orange diamonds: the comparison group.
@@ -1121,8 +1128,8 @@ with chart3_area:
             fig3.add_vline(x=0.5, line_dash="dot", line_color=TEXT_COLOR, opacity=0.6)
             fig3.update_layout(
                 title=dict(
-                    text=f"Lenders — Lowest Raw Approval Rate for {focus_label}<br>"
-                         f"<sup>(minimum {min_applications:,} applications | bottom {len(bottom_lenders)} | 95% CI shown)</sup>",
+                    text=f"Lenders with the biggest gap between {comparison_label} and {focus_label}<br>"
+                         f"<sup>(minimum {min_applications:,} applications from both groups | top {len(bottom_lenders)} | 95% CI shown)</sup>",
                     font=dict(size=14, color=TEXT_COLOR)
                 ),
                 xaxis=dict(title="Raw approval rate (% of applications approved)", tickformat=".0%", range=[0, 1.15],
@@ -1141,8 +1148,8 @@ with chart3_area:
             overall_rate = focus_df[target_var].mean()
             st.markdown(f"""
             **Overall raw approval rate for {focus_label} across all lenders:** {overall_rate:.1%}  
-            **Lowest in this list:** {bottom_lenders['approval_rate'].min():.1%} — {bottom_lenders.iloc[0]['institution']}  
-            **Highest in this list:** {bottom_lenders['approval_rate'].max():.1%} — {bottom_lenders.iloc[-1]['institution']}
+            **Lowest in this list:** {bottom_lenders['approval_rate'].min():.1%} — {bottom_lenders.loc[bottom_lenders['approval_rate'].idxmin(), 'institution']}  
+            **Highest in this list:** {bottom_lenders['approval_rate'].max():.1%} — {bottom_lenders.loc[bottom_lenders['approval_rate'].idxmax(), 'institution']}
             """)
 
             download_df = bottom_lenders[['lei', 'institution', 'approval_rate', 'n_applications']].copy()
@@ -1164,7 +1171,7 @@ with chart4_area:
     st.subheader("Chart 4 - Automated Underwriting Systems: Raw Approval Rates")
     st.markdown(f"""
     Raw approval rate for **{focus_label}** applicants processed through each automated 
-    underwriting system, ordered from lowest to highest. This is the observed approval 
+    underwriting system, with the biggest gap first. This is the observed approval 
     percentage — not model-based.
     """)
 
@@ -1252,7 +1259,12 @@ with chart4_area:
                         on='aus_code', how='left'
                     )
 
-                aus_stats = aus_stats.sort_values('approval_rate', ascending=True)
+                # Plotly draws from the bottom up, so this puts the biggest gap at the top
+                if 'comp_approval_rate' in aus_stats.columns:
+                    aus_stats['gap'] = aus_stats['comp_approval_rate'] - aus_stats['approval_rate']
+                    aus_stats = aus_stats.sort_values('gap', ascending=True)
+                else:
+                    aus_stats = aus_stats.sort_values('approval_rate', ascending=False)
 
                 aus_height_px = max(250, len(aus_stats) * 60 + 100)
                 # Blue bars: the chosen group. Orange diamonds: the comparison group.
@@ -1335,7 +1347,7 @@ with chart4_area:
                 fig4.update_layout(
                     title=dict(
                         text=f"AUS — Raw Approval Rate for {focus_label}<br>"
-                             f"<sup>(minimum {aus_min} applications | ordered lowest to highest | 95% CI shown)</sup>",
+                             f"<sup>(minimum {aus_min} applications | biggest gap first | 95% CI shown)</sup>",
                         font=dict(size=14, color=TEXT_COLOR)
                     ),
                     xaxis=dict(title="Raw approval rate (% of applications approved)", tickformat=".0%", range=[0, 1.15],
@@ -1351,8 +1363,8 @@ with chart4_area:
                 )
                 st.plotly_chart(fig4, use_container_width=True)
 
-                best_aus  = aus_stats.iloc[-1]
-                worst_aus = aus_stats.iloc[0]
+                best_aus  = aus_stats.loc[aus_stats['approval_rate'].idxmax()]
+                worst_aus = aus_stats.loc[aus_stats['approval_rate'].idxmin()]
                 st.markdown(f"""
                 **Highest approval rate:** {best_aus['approval_rate']:.1%} — {best_aus['aus_name']} (n={int(best_aus['n_applications']):,})  
                 **Lowest approval rate:** {worst_aus['approval_rate']:.1%} — {worst_aus['aus_name']} (n={int(worst_aus['n_applications']):,})

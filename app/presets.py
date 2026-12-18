@@ -8,6 +8,9 @@ To add or remove a preset, edit it here and run build_presets.py again.
 DATA_FILE    = "app/hmda_all_nf.parquet"
 RESULTS_FILE = "app/preset_results.parquet"
 
+# The official name for each lender ID code, saved by prepare_lender_names.py
+LENDER_FILE  = "app/lender_names.csv"
+
 # The outcome: 1 = the loan was made, 0 = the application was denied
 TARGET = "approved_originated_or_denied"
 
