@@ -1,0 +1,7 @@
+# The app's look. The charts are designed for this black background.
+[theme]
+base = "dark"
+backgroundColor = "#0e1117"
+secondaryBackgroundColor = "#262b36"
+textColor = "#f2f2f2"
+primaryColor = "#338ced"
